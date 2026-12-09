@@ -1,0 +1,283 @@
+"""Downloading with yt-dlp (+ ffmpeg for MP3 and for the basic upscale).
+
+All yt-dlp / ffmpeg calls are blocking, so they run in a thread via
+asyncio.to_thread.
+
+Priority queue: Pro downloads use a wider semaphore (more parallel
+slots) than Free downloads, so Pro users wait less. Simple and honest —
+see README for the exact numbers.
+"""
+
+import asyncio
+import glob
+import os
+import re
+import shutil
+import subprocess
+import uuid
+
+import aiohttp
+import yt_dlp
+from yt_dlp.utils import DownloadError
+
+# yt-dlp format selectors per quality button.
+QUALITY_FORMATS = {
+    "360": "bestvideo[height<=360]+bestaudio/best[height<=360]",
+    "480": "bestvideo[height<=480]+bestaudio/best[height<=480]",
+    "720": "bestvideo[height<=720]+bestaudio/best[height<=720]",
+    "1080": "bestvideo[height<=1080]+bestaudio/best[height<=1080]",
+}
+
+IMAGE_EXTENSIONS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp")
+
+# Source format for the upscale flow: best video up to 720P, falling back
+# to the best available video if the source has no <=720P version.
+UPSCALE_SOURCE_FORMAT = (
+    "bestvideo[height<=720]+bestaudio/best[height<=720]/bestvideo+bestaudio/best"
+)
+
+# Free users share 1 download slot; Pro users share 3. Paid users get in
+# faster and can run more downloads at once. Tune in config if needed.
+NORMAL_SEMAPHORE = asyncio.Semaphore(1)
+PRIORITY_SEMAPHORE = asyncio.Semaphore(3)
+
+
+class DownloadFailed(Exception):
+    """Raised when yt-dlp (or an image fetch) cannot get the media."""
+
+
+class UpscaleUnavailable(Exception):
+    """Raised when the upscale step cannot run (e.g. no ffmpeg)."""
+
+
+def ffmpeg_location() -> str | None:
+    """System ffmpeg if present, else the static binary bundled by imageio-ffmpeg."""
+    exe = shutil.which("ffmpeg")
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg
+
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        return None
+
+
+def detect_platform(url: str) -> str:
+    """Rough platform label used for the reply text."""
+    low = url.lower()
+    if "youtube.com" in low or "youtu.be" in low:
+        return "YouTube"
+    if "tiktok.com" in low:
+        return "TikTok"
+    if "instagram.com" in low:
+        return "Instagram"
+    if "twitter.com" in low or "x.com" in low:
+        return "X / Twitter"
+    if "facebook.com" in low or "fb.watch" in low:
+        return "Facebook"
+    return "link"
+
+
+def is_image_url(url: str) -> bool:
+    path = url.split("?", 1)[0].lower()
+    return path.endswith(IMAGE_EXTENSIONS)
+
+
+def _base_opts(out_dir: str, max_file_mb: int) -> dict:
+    opts = {
+        "outtmpl": os.path.join(out_dir, "%(id)s.%(ext)s"),
+        "quiet": True,
+        "no_warnings": True,
+        "noplaylist": True,
+        "retries": 3,
+        "fragment_retries": 3,
+        "socket_timeout": 30,
+        "geo_bypass": True,
+        "max_filesize": max_file_mb * 1024 * 1024,
+    }
+    ffmpeg = ffmpeg_location()
+    if ffmpeg:
+        opts["ffmpeg_location"] = ffmpeg
+    return opts
+
+
+def _find_file(out_dir: str) -> str | None:
+    files = [f for f in glob.glob(os.path.join(out_dir, "*")) if os.path.isfile(f)]
+    if not files:
+        return None
+    # If several files exist (e.g. video + thumbnail), take the largest.
+    return max(files, key=os.path.getsize)
+
+
+def _extract_info_sync(url: str, out_dir: str, max_file_mb: int) -> dict:
+    opts = _base_opts(out_dir, max_file_mb)
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            return ydl.extract_info(url, download=False)
+    except DownloadError as exc:
+        raise DownloadFailed(str(exc)) from exc
+
+
+async def extract_info(url: str, out_dir: str, max_file_mb: int) -> dict:
+    return await asyncio.to_thread(_extract_info_sync, url, out_dir, max_file_mb)
+
+
+def has_video(info: dict) -> bool:
+    """True if the URL is (or contains) a video."""
+    for fmt in info.get("formats") or []:
+        if fmt.get("vcodec") not in (None, "none"):
+            return True
+    return info.get("vcodec") not in (None, "none")
+
+
+def _download_sync(url: str, out_dir: str, max_file_mb: int, kind: str) -> str:
+    opts = _base_opts(out_dir, max_file_mb)
+    if kind == "mp3":
+        opts["format"] = "bestaudio/best"
+        opts["postprocessors"] = [
+            {
+                "key": "FFmpegExtractAudio",
+                "preferredcodec": "mp3",
+                "preferredquality": "192",
+            }
+        ]
+    elif kind == "upsrc":
+        # Source for the upscale flow (best <=720P, else best available).
+        opts["format"] = UPSCALE_SOURCE_FORMAT
+        opts["merge_output_format"] = "mp4"
+    else:  # video quality, e.g. "720"
+        opts["format"] = QUALITY_FORMATS[kind]
+        opts["merge_output_format"] = "mp4"
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            ydl.download([url])
+    except DownloadError as exc:
+        raise DownloadFailed(str(exc)) from exc
+    path = _find_file(out_dir)
+    if not path:
+        raise DownloadFailed("Download finished but no file was created.")
+    return path
+
+
+async def download_media(
+    url: str, kind: str, out_dir: str, max_file_mb: int, priority: bool = False
+) -> str:
+    """Download a video quality ("360"/"480"/"720"/"1080") or "mp3".
+
+    Returns the file path. `priority=True` (Pro) uses the wider
+    semaphore, so paid users wait less in the queue.
+    """
+    sem = PRIORITY_SEMAPHORE if priority else NORMAL_SEMAPHORE
+    async with sem:
+        return await asyncio.to_thread(_download_sync, url, out_dir, max_file_mb, kind)
+
+
+# ----------------------------------------------------------------------
+# AI Upscale — INTEGRATION POINT
+# ----------------------------------------------------------------------
+# Honest status: there is NO real AI upscaler wired in yet. What runs today
+# is a basic ffmpeg upscale (lanczos scaling to 1080p height). The bot
+# labels it "basic upscale" everywhere — it never claims AI quality.
+#
+# To plug in a real AI upscaler later (e.g. Real-ESRGAN on a GPU server),
+# replace ONLY the body of upscale_to_1080() below. Keep its contract:
+#   input:  path to a downloaded video file
+#   output: path to a 1080p-high video file (mp4)
+#   raises: UpscaleUnavailable if the upscaler is not reachable,
+#           DownloadFailed if the upscale run itself fails.
+# Everything else (tier gate, button, caption, quota) already calls this
+# one function, so no other code has to change.
+# ----------------------------------------------------------------------
+
+def _upscale_sync(src_path: str, dst_path: str) -> None:
+    ffmpeg = ffmpeg_location()
+    if not ffmpeg:
+        raise UpscaleUnavailable(
+            "Upscale is not connected on this server (ffmpeg is missing)."
+        )
+    cmd = [
+        ffmpeg, "-y", "-i", src_path,
+        "-vf", "scale=-2:1080:flags=lanczos",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+        "-c:a", "copy", dst_path,
+    ]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+    except subprocess.TimeoutExpired as exc:
+        raise DownloadFailed("Upscale took too long and was stopped.") from exc
+    if result.returncode != 0 or not os.path.exists(dst_path):
+        tail = (result.stderr or "")[-300:]
+        raise DownloadFailed(f"Upscale failed. {tail}")
+
+
+async def upscale_to_1080(src_path: str, out_dir: str) -> str:
+    """Basic upscale of a video to 1080p height (ffmpeg lanczos).
+
+    NOT a neural/AI upscale — see the integration-point note above. The bot
+    always tells the user this is a basic upscale.
+    """
+    dst_path = os.path.join(out_dir, f"upscaled_{uuid.uuid4().hex[:8]}.mp4")
+    await asyncio.to_thread(_upscale_sync, src_path, dst_path)
+    return dst_path
+
+
+async def download_thumbnail(info: dict, out_dir: str) -> str | None:
+    """Download the video thumbnail as a photo. Returns the path or None."""
+    thumb_url = info.get("thumbnail")
+    if not thumb_url:
+        thumbs = info.get("thumbnails") or []
+        if thumbs:
+            thumb_url = thumbs[-1].get("url")
+    if not thumb_url:
+        return None
+    ext = ".jpg"
+    low = thumb_url.split("?", 1)[0].lower()
+    for candidate in IMAGE_EXTENSIONS:
+        if low.endswith(candidate):
+            ext = candidate
+            break
+    path = os.path.join(out_dir, f"thumb_{uuid.uuid4().hex[:8]}{ext}")
+    return await _fetch_file(thumb_url, path)
+
+
+async def download_image_url(url: str, out_dir: str) -> str:
+    """Download a direct image link (jpg/png/webp/...)."""
+    ext = ".jpg"
+    low = url.split("?", 1)[0].lower()
+    for candidate in IMAGE_EXTENSIONS:
+        if low.endswith(candidate):
+            ext = candidate
+            break
+    path = os.path.join(out_dir, f"image_{uuid.uuid4().hex[:8]}{ext}")
+    result = await _fetch_file(url, path)
+    if result is None:
+        raise DownloadFailed("Could not download the image.")
+    return result
+
+
+async def _fetch_file(url: str, path: str) -> str | None:
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=60)) as resp:
+                if resp.status != 200:
+                    return None
+                with open(path, "wb") as f:
+                    f.write(await resp.read())
+        return path if os.path.getsize(path) > 0 else None
+    except Exception:
+        return None
+
+
+def make_job_dir(base_dir: str) -> str:
+    """A fresh temp folder for one download; the caller deletes it afterwards."""
+    path = os.path.join(base_dir, uuid.uuid4().hex[:12])
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def cleanup(path: str) -> None:
+    shutil.rmtree(path, ignore_errors=True)
+
+
+URL_RE = re.compile(r"https?://[^\s]+")

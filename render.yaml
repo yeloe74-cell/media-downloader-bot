@@ -1,0 +1,27 @@
+services:
+  - type: web
+    name: media-downloader-bot
+    env: python
+    buildCommand: pip install -r requirements.txt
+    startCommand: python bot.py
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: MODE
+        value: webhook
+      - key: WEBHOOK_URL
+        sync: false
+      - key: FREE_VIDEO_LIMIT
+        value: "10"
+      - key: FREE_PHOTO_LIMIT
+        value: "30"
+      - key: PRO_VIDEO_LIMIT
+        value: "300"
+      - key: PRO_PHOTO_LIMIT
+        value: "1000"
+      - key: STARS_PRICE_7_DAYS
+        value: "49"
+      - key: STARS_PRICE_30_DAYS
+        value: "149"
+      - key: STARS_PRICE_90_DAYS
+        value: "399"
