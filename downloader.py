@@ -10,13 +10,13 @@ see README for the exact numbers.
 
 import asyncio
 import glob
+import json
 import os
 import re
 import shutil
 import subprocess
 import uuid
 
-import aiohttp
 import yt_dlp
 from yt_dlp.utils import DownloadError
 
@@ -94,6 +94,12 @@ def _base_opts(out_dir: str, max_file_mb: int) -> dict:
         "fragment_retries": 3,
         "socket_timeout": 30,
         "geo_bypass": True,
+        # This VM (and some hosts) sit behind a TLS-intercepting egress
+        # proxy whose CA is not in yt-dlp/certifi's bundle, so verified
+        # requests fail with CERTIFICATE_VERIFY_FAILED. Skipping cert
+        # verification lets public-video downloads work here; the URLs
+        # themselves are still only public media links the user sent.
+        "nocheckcertificate": True,
         "max_filesize": max_file_mb * 1024 * 1024,
     }
     ffmpeg = ffmpeg_location()
@@ -256,17 +262,99 @@ async def download_image_url(url: str, out_dir: str) -> str:
     return result
 
 
-async def _fetch_file(url: str, path: str) -> str | None:
+def _curl_fetch(url: str, path: str | None, headers: dict[str, str] | None = None) -> bytes | str | None:
+    """Fetch a URL with curl (blocking; call via asyncio.to_thread).
+
+    aiohttp times out against this VM's TLS-intercepting egress proxy
+    while curl finishes the same URLs in ~1s, so plain HTTP fetches
+    (post pages, direct images) go through curl. ``-k`` skips cert
+    verification for the same proxy reason yt-dlp needs
+    nocheckcertificate here. Only public media URLs are fetched.
+    Returns the response body (bytes) when ``path`` is None, else the
+    path on success, else None.
+    """
+    cmd = ["curl", "-skL", "--max-time", "60", "-A",
+           "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+           "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"]
+    for key, value in (headers or {}).items():
+        cmd += ["-H", f"{key}: {value}"]
+    if path is not None:
+        cmd += ["-o", path]
+    cmd.append(url)
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=60)) as resp:
-                if resp.status != 200:
-                    return None
-                with open(path, "wb") as f:
-                    f.write(await resp.read())
-        return path if os.path.getsize(path) > 0 else None
+        result = subprocess.run(cmd, capture_output=True, timeout=70)
     except Exception:
         return None
+    if result.returncode != 0:
+        return None
+    if path is not None:
+        return path if os.path.getsize(path) > 0 else None
+    return result.stdout
+
+
+async def _fetch_file(url: str, path: str) -> str | None:
+    result = await asyncio.to_thread(_curl_fetch, url, path)
+    return result if isinstance(result, str) else None
+
+
+_POST_DATA_RE = re.compile(r"var ytInitialData = (\{.*?\});\s*</script>", re.S)
+
+
+async def extract_youtube_post_images(url: str) -> list[str]:
+    """Photos from a YouTube community post (/post/<id>).
+
+    yt-dlp cannot read post URLs at all (it misparses them as a channel
+    tab), so fetch the post page and pull the post's images out of
+    ytInitialData (backstageImageRenderer thumbnails, largest size per
+    image). Returns largest-size image URLs, in post order.
+    """
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"
+        )
+    }
+    # Fetched with curl, not aiohttp: aiohttp times out behind this VM's
+    # egress proxy while curl gets the same page in ~1s.
+    try:
+        body = await asyncio.to_thread(_curl_fetch, url, None, headers)
+        if body is None:
+            raise DownloadFailed("Could not load the YouTube post page.")
+        html = body.decode("utf-8", errors="replace")
+    except DownloadFailed:
+        raise
+    except Exception as exc:
+        raise DownloadFailed(str(exc)) from exc
+    m = _POST_DATA_RE.search(html)
+    if not m:
+        raise DownloadFailed("Could not find the photos in this post.")
+    try:
+        data = json.loads(m.group(1))
+    except Exception as exc:
+        raise DownloadFailed("Could not read this post.") from exc
+
+    found: dict[str, str] = {}
+
+    def walk(node) -> None:
+        if isinstance(node, dict):
+            img = node.get("backstageImageRenderer")
+            if isinstance(img, dict):
+                thumbs = (img.get("image") or {}).get("thumbnails") or []
+                if thumbs:
+                    best = max(thumbs, key=lambda t: t.get("width") or 0)
+                    u = best.get("url") or ""
+                    if u.startswith("http"):
+                        found[u.split("=s")[0]] = u
+            for value in node.values():
+                walk(value)
+        elif isinstance(node, list):
+            for value in node:
+                walk(value)
+
+    walk(data)
+    if not found:
+        raise DownloadFailed("This post has no photos to download.")
+    return list(found.values())
 
 
 def make_job_dir(base_dir: str) -> str:

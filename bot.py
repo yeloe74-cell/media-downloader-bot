@@ -13,6 +13,7 @@ import logging
 from aiohttp import web
 from telegram import Update
 from telegram.ext import Application
+from telegram.request import HTTPXRequest
 
 from config import load_config
 from database import Database
@@ -32,6 +33,15 @@ def build_application(cfg, db) -> Application:
     app = (
         Application.builder()
         .token(cfg.bot_token)
+        .request(
+            HTTPXRequest(
+                connection_pool_size=8,
+                connect_timeout=30.0,
+                read_timeout=30.0,
+                write_timeout=30.0,
+                pool_timeout=30.0,
+            )
+        )
         .post_init(post_init)
         .build()
     )

@@ -42,6 +42,7 @@ from downloader import (
     download_media,
     download_thumbnail,
     extract_info,
+    extract_youtube_post_images,
     has_video,
     is_image_url,
     make_job_dir,
@@ -318,6 +319,45 @@ async def _start_single(message, context, user, u, tier, url: str) -> None:
         )
         return
 
+    if "youtu" in url and "/post/" in url:
+        # YouTube community post — photos, not a video. yt-dlp cannot
+        # read post URLs, so the photos are pulled from the post page.
+        # One post costs 1 photo quota, however many photos it has.
+        remaining = await db.quota_remaining(user.id, "photo", tier.photo_limit)
+        if remaining <= 0:
+            await message.reply_text(
+                f"📷 You have used all {tier.photo_limit} photos for today.\n"
+                "Your photo quota resets tomorrow (UTC). Upgrade with /plan "
+                "for a bigger daily limit."
+            )
+            return
+        wait = await message.reply_text("🔍 Reading the post…")
+        try:
+            images = await extract_youtube_post_images(url)
+        except DownloadFailed as exc:
+            await wait.edit_text(
+                "❌ I could not read this post. It may be private, removed "
+                "or unsupported.\n"
+                f"Details: {_short(str(exc), 150)}"
+            )
+            return
+        job_id = uuid.uuid4().hex[:12]
+        JOBS[job_id] = {"user_id": user.id, "url": url,
+                        "title": f"YouTube post — {len(images)} photo(s)",
+                        "platform": "YouTube", "info": None, "is_image": False,
+                        "image_urls": images}
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton(
+                f"📷 Download Photo{'s' if len(images) > 1 else ''} ({len(images)})",
+                callback_data=f"dl:photo:{job_id}")
+        ]])
+        await wait.edit_text(
+            f"📷 *YouTube post — {len(images)} photo(s)*\n"
+            "Tap to download them in original quality.",
+            parse_mode="Markdown", reply_markup=keyboard,
+        )
+        return
+
     remaining = await db.quota_remaining(user.id, "video", tier.video_limit)
     if remaining <= 0:
         await message.reply_text(
@@ -460,19 +500,40 @@ async def _on_download_choice(update: Update, context: ContextTypes.DEFAULT_TYPE
         priority = tier.priority
 
         if kind == "photo":
-            if job["is_image"]:
+            if job.get("image_urls"):
+                # YouTube community post: several photos, 1 photo quota.
+                paths = []
+                for img_url in job["image_urls"][:10]:
+                    paths.append(await download_image_url(img_url, job_dir))
+                for i, path in enumerate(paths):
+                    await _check_size(path, cfg)
+                    with open(path, "rb") as f:
+                        await context.bot.send_photo(
+                            chat_id=query.message.chat_id, photo=f,
+                            filename=os.path.basename(path),
+                            caption=f"📷 {_short(title)} ({i + 1}/{len(paths)})"
+                            if i == 0 else None,
+                        )
+            elif job["is_image"]:
                 path = await download_image_url(url, job_dir)
+                await _check_size(path, cfg)
+                with open(path, "rb") as f:
+                    await context.bot.send_photo(
+                        chat_id=query.message.chat_id, photo=f,
+                        filename=os.path.basename(path),
+                        caption=f"📷 {_short(title)}",
+                    )
             else:
                 path = await download_thumbnail(info, job_dir)
                 if path is None:
                     raise DownloadFailed("No photo found for this link.")
-            await _check_size(path, cfg)
-            with open(path, "rb") as f:
-                await context.bot.send_photo(
-                    chat_id=query.message.chat_id, photo=f,
-                    filename=os.path.basename(path),
-                    caption=f"📷 {_short(title)}",
-                )
+                await _check_size(path, cfg)
+                with open(path, "rb") as f:
+                    await context.bot.send_photo(
+                        chat_id=query.message.chat_id, photo=f,
+                        filename=os.path.basename(path),
+                        caption=f"📷 {_short(title)}",
+                    )
         elif kind == "mp3":
             path = await download_media(url, "mp3", job_dir, cfg.max_file_mb, priority)
             await _check_size(path, cfg)
