@@ -1,0 +1,6 @@
+# Railway (Nixpacks) needs the curl binary: the bot fetches YouTube post
+# pages and direct images with curl first, aiohttp second. Without this,
+# Railway's Python image has no curl and post-photo downloads fail with
+# "Could not load the YouTube post page."
+[phases.setup]
+aptPkgs = ["curl"]

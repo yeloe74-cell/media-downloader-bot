@@ -11,14 +11,18 @@ see README for the exact numbers.
 import asyncio
 import glob
 import json
+import logging
 import os
 import re
 import shutil
 import subprocess
 import uuid
 
+import aiohttp
 import yt_dlp
 from yt_dlp.utils import DownloadError
+
+log = logging.getLogger(__name__)
 
 # yt-dlp format selectors per quality button.
 QUALITY_FORMATS = {
@@ -283,18 +287,60 @@ def _curl_fetch(url: str, path: str | None, headers: dict[str, str] | None = Non
     cmd.append(url)
     try:
         result = subprocess.run(cmd, capture_output=True, timeout=70)
-    except Exception:
+    except Exception as exc:  # e.g. curl binary missing on the host
+        log.warning("curl fetch failed for %s: %r", url, exc)
         return None
     if result.returncode != 0:
+        log.warning("curl fetch failed for %s: exit %s, stderr %.200s",
+                    url, result.returncode, result.stderr.decode("utf-8", "replace"))
         return None
     if path is not None:
         return path if os.path.getsize(path) > 0 else None
     return result.stdout
 
 
+async def _aiohttp_fetch(url: str, path: str | None,
+                        headers: dict[str, str] | None = None) -> bytes | str | None:
+    """Same fetch via aiohttp, used when curl is missing or fails.
+
+    Railway's container has no curl binary, so curl-only fetching breaks
+    there; on a plain host (no intercepting proxy) aiohttp works fine.
+    trust_env=True lets it honour proxy env vars when they exist.
+    Returns the response body (bytes) when ``path`` is None, else the
+    path on success, else None.
+    """
+    try:
+        timeout = aiohttp.ClientTimeout(total=60)
+        async with aiohttp.ClientSession(timeout=timeout, trust_env=True) as session:
+            async with session.get(url, headers=headers) as resp:
+                if resp.status != 200:
+                    log.warning("aiohttp fetch failed for %s: HTTP %s", url, resp.status)
+                    return None
+                if path is not None:
+                    with open(path, "wb") as fh:
+                        async for chunk in resp.content.iter_chunked(65536):
+                            fh.write(chunk)
+                    return path if os.path.getsize(path) > 0 else None
+                return await resp.read()
+    except Exception as exc:
+        log.warning("aiohttp fetch failed for %s: %r", url, exc)
+        return None
+
+
+async def _fetch_plain(url: str, headers: dict[str, str] | None = None) -> bytes | None:
+    """Fetch a page/body: curl first (fast behind intercepting proxies),
+    aiohttp as fallback (hosts without a curl binary, e.g. Railway)."""
+    body = await asyncio.to_thread(_curl_fetch, url, None, headers)
+    if isinstance(body, bytes) and body:
+        return body
+    return await _aiohttp_fetch(url, None, headers)
+
+
 async def _fetch_file(url: str, path: str) -> str | None:
     result = await asyncio.to_thread(_curl_fetch, url, path)
-    return result if isinstance(result, str) else None
+    if isinstance(result, str):
+        return result
+    return await _aiohttp_fetch(url, path)
 
 
 _POST_DATA_RE = re.compile(r"var ytInitialData = (\{.*?\});\s*</script>", re.S)
@@ -314,10 +360,10 @@ async def extract_youtube_post_images(url: str) -> list[str]:
             "(KHTML, like Gecko) Chrome/120.0 Safari/537.36"
         )
     }
-    # Fetched with curl, not aiohttp: aiohttp times out behind this VM's
-    # egress proxy while curl gets the same page in ~1s.
+    # curl first, aiohttp fallback: Railway's container has no curl binary,
+    # while the Muse VM's proxy breaks aiohttp — each host uses the one that works.
     try:
-        body = await asyncio.to_thread(_curl_fetch, url, None, headers)
+        body = await _fetch_plain(url, headers)
         if body is None:
             raise DownloadFailed("Could not load the YouTube post page.")
         html = body.decode("utf-8", errors="replace")
