@@ -40,18 +40,62 @@ UPSCALE_SOURCE_FORMAT = (
     "bestvideo[height<=720]+bestaudio/best[height<=720]/bestvideo+bestaudio/best"
 )
 
-# Free users share 1 download slot; Pro users share 3. Paid users get in
-# faster and can run more downloads at once. Tune in config if needed.
-NORMAL_SEMAPHORE = asyncio.Semaphore(1)
-PRIORITY_SEMAPHORE = asyncio.Semaphore(3)
-
-
 class DownloadFailed(Exception):
     """Raised when yt-dlp (or an image fetch) cannot get the media."""
 
 
 class UpscaleUnavailable(Exception):
     """Raised when the upscale step cannot run (e.g. no ffmpeg)."""
+
+
+# YouTube player clients to try, in order. YouTube's "Sign in to confirm
+# you're not a bot" check blocks the default web client from datacenter
+# IPs (e.g. Railway), so the web client alone fails there. The TV
+# embedded client is not subject to that check and still returns full
+# formats (via m3u8); mobile clients are a last resort — for some videos
+# their formats are SABR-only and come back without URLs.
+_YT_CLIENT_SETS = (
+    ["web"],
+    ["tv_embedded"],
+    ["android", "ios"],
+)
+
+
+def _is_youtube_url(url: str) -> bool:
+    low = url.lower()
+    return "youtube.com" in low or "youtu.be" in low
+
+
+def _looks_like_bot_check(message: str) -> bool:
+    """True when YouTube refused with its 'Sign in to confirm you're not
+    a bot' challenge (the datacenter-IP block)."""
+    low = message.lower()
+    return "sign in to confirm" in low or "not a bot" in low
+
+
+def _with_client(opts: dict, clients: list[str] | None) -> dict:
+    if not clients:
+        return opts
+    new = dict(opts)
+    new["extractor_args"] = {"youtube": {"player_client": clients}}
+    return new
+
+
+def _bot_check_failed(last_exc: Exception | None) -> DownloadFailed:
+    """Friendly error when every client hit YouTube's bot check."""
+    if last_exc is not None and _looks_like_bot_check(str(last_exc)):
+        return DownloadFailed(
+            "YouTube is blocking downloads from this server right now "
+            "(bot check). Please try again later."
+        )
+    return DownloadFailed(str(last_exc)) if last_exc else DownloadFailed(
+        "Could not download this video."
+    )
+
+# Free users share 1 download slot; Pro users share 3. Paid users get in
+# faster and can run more downloads at once. Tune in config if needed.
+NORMAL_SEMAPHORE = asyncio.Semaphore(1)
+PRIORITY_SEMAPHORE = asyncio.Semaphore(3)
 
 
 def ffmpeg_location() -> str | None:
@@ -121,12 +165,38 @@ def _find_file(out_dir: str) -> str | None:
 
 
 def _extract_info_sync(url: str, out_dir: str, max_file_mb: int) -> dict:
-    opts = _base_opts(out_dir, max_file_mb)
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            return ydl.extract_info(url, download=False)
-    except DownloadError as exc:
-        raise DownloadFailed(str(exc)) from exc
+    base = _base_opts(out_dir, max_file_mb)
+    # YouTube only: try each player client until one returns the video.
+    # The web client is best when the host IP is not flagged; when it is
+    # flagged the bot check fails and tv_embedded takes over.
+    attempts = _YT_CLIENT_SETS if _is_youtube_url(url) else (None,)
+    last_exc: Exception | None = None
+    for clients in attempts:
+        opts = _with_client(base, clients)
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+        except DownloadError as exc:
+            last_exc = exc
+            msg = str(exc)
+            # Bot check, or the client returned no playable formats at all
+            # (e.g. SABR-only mobile formats) — both mean "try the next
+            # client". Anything else (private/removed video) fails fast.
+            if _looks_like_bot_check(msg) or \
+                    "requested format is not available" in msg.lower():
+                log.warning("YouTube extract failed with client %s, "
+                            "trying next: %.120s", clients, msg)
+                continue
+            raise DownloadFailed(msg) from exc
+        # Some clients return metadata with no playable video (SABR-only
+        # formats come back without URLs) — try the next client.
+        if _is_youtube_url(url) and not has_video(info):
+            log.warning("No video formats from client %s, trying next",
+                        clients)
+            last_exc = DownloadFailed("No playable video formats found.")
+            continue
+        return info
+    raise _bot_check_failed(last_exc) from last_exc
 
 
 async def extract_info(url: str, out_dir: str, max_file_mb: int) -> dict:
@@ -142,10 +212,10 @@ def has_video(info: dict) -> bool:
 
 
 def _download_sync(url: str, out_dir: str, max_file_mb: int, kind: str) -> str:
-    opts = _base_opts(out_dir, max_file_mb)
+    base = _base_opts(out_dir, max_file_mb)
     if kind == "mp3":
-        opts["format"] = "bestaudio/best"
-        opts["postprocessors"] = [
+        base["format"] = "bestaudio/best"
+        base["postprocessors"] = [
             {
                 "key": "FFmpegExtractAudio",
                 "preferredcodec": "mp3",
@@ -154,20 +224,42 @@ def _download_sync(url: str, out_dir: str, max_file_mb: int, kind: str) -> str:
         ]
     elif kind == "upsrc":
         # Source for the upscale flow (best <=720P, else best available).
-        opts["format"] = UPSCALE_SOURCE_FORMAT
-        opts["merge_output_format"] = "mp4"
+        base["format"] = UPSCALE_SOURCE_FORMAT
+        base["merge_output_format"] = "mp4"
     else:  # video quality, e.g. "720"
-        opts["format"] = QUALITY_FORMATS[kind]
-        opts["merge_output_format"] = "mp4"
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            ydl.download([url])
-    except DownloadError as exc:
-        raise DownloadFailed(str(exc)) from exc
-    path = _find_file(out_dir)
-    if not path:
-        raise DownloadFailed("Download finished but no file was created.")
-    return path
+        base["format"] = QUALITY_FORMATS[kind]
+        base["merge_output_format"] = "mp4"
+    # Same client fallback as extract_info: web first, tv_embedded when
+    # the web client hits YouTube's bot check, mobile last.
+    attempts = _YT_CLIENT_SETS if _is_youtube_url(url) else (None,)
+    last_exc: Exception | None = None
+    for i, clients in enumerate(attempts):
+        if i > 0:
+            # A failed attempt may leave partial files behind; clear them
+            # so _find_file cannot pick up a stale fragment.
+            for stale in glob.glob(os.path.join(out_dir, "*")):
+                try:
+                    os.remove(stale)
+                except OSError:
+                    pass
+        opts = _with_client(base, clients)
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([url])
+        except DownloadError as exc:
+            last_exc = exc
+            msg = str(exc)
+            if _looks_like_bot_check(msg) or \
+                    "requested format is not available" in msg.lower():
+                log.warning("YouTube download failed with client %s, "
+                            "trying next: %.120s", clients, msg)
+                continue
+            raise DownloadFailed(msg) from exc
+        path = _find_file(out_dir)
+        if not path:
+            raise DownloadFailed("Download finished but no file was created.")
+        return path
+    raise _bot_check_failed(last_exc) from last_exc
 
 
 async def download_media(
